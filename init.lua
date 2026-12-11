@@ -168,6 +168,9 @@ if not vim.g.vscode then
 
     vim.api.nvim_create_autocmd("PackChanged", {
         callback = function(ev)
+            if ev.data.kind == "delete" then
+                return
+            end
             if ev.data.spec.name == "nvim-treesitter" then
                 vim.cmd "TSUpdate"
             elseif ev.data.spec.name == "firenvim" then
@@ -179,7 +182,14 @@ end
 -- }}}
 
 -- Keymaps {{{
-vim.keymap.set("n", "<esc>", "<cmd>nohlsearch<bar>diffupdate<bar>normal! <c-l><cr>", { desc = ":help CTRL-L-default" })
+vim.keymap.set(
+    "n",
+    "<esc>",
+    "<cmd>nohlsearch<bar>diffupdate"
+        .. "<bar>call nvim_buf_clear_namespace(0, nvim_create_namespace('nvim.multicursor'), 0, -1)"
+        .. "<bar>normal! <c-l><cr>",
+    { desc = ":help CTRL-L-default" }
+)
 vim.keymap.set("n", "<c-s>", "<cmd>update<cr>", { desc = "Save buffer" })
 vim.keymap.set("n", "<m-s>", "<cmd>wall<cr>", { desc = "Save all buffers" })
 vim.keymap.set("n", "<leader><c-s>", "<cmd>noautocmd update<cr>", { desc = "Save without auto-format" })
@@ -211,24 +221,11 @@ if not vim.g.vscode then
     vim.keymap.set("n", "\\H", function()
         vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled())
     end, { desc = "Toggle inlay hints" })
-    vim.keymap.set("n", "<leader>d", vim.diagnostic.open_float, { desc = "Show diagnostic" })
     vim.keymap.set("n", "<leader>e", "<cmd>edit<cr>", { desc = "Reload file" })
-    vim.keymap.set("n", "<leader>n", "<cmd>enew<cr>", { desc = "Reload file" })
+    vim.keymap.set("n", "<leader>n", "<cmd>enew<cr>", { desc = "New buffer" })
     vim.keymap.set("n", "<leader>pu", vim.pack.update, { desc = "Update plugins" })
-    vim.keymap.set("n", "<leader>pr", function()
-        vim.pack.update(nil, { target = "lockfile" })
-    end, { desc = "Restore plugins" })
-    vim.keymap.set("n", "<leader>px", function()
-        local inactive = vim.iter(vim.pack.get())
-            :filter(function(x)
-                return not x.active
-            end)
-            :map(function(x)
-                return x.spec.name
-            end)
-            :totable()
-        vim.pack.del(inactive)
-    end, { desc = "Delete inactive plugins" })
+    vim.keymap.set("n", "<leader>pr", "<cmd>packupdate ++lockfile<cr>", { desc = "Restore plugins" })
+    vim.keymap.set("n", "<leader>px", "<cmd>packdel ++all<cr>", { desc = "Delete inactive plugins" })
     local function window_navigation(key, direction)
         vim.keymap.set({ "n", "t" }, key, function()
             if vim.fn.winnr(direction) ~= vim.fn.winnr() then
@@ -352,7 +349,6 @@ if not vim.g.vscode then
     end, { desc = "Toggle terminal" })
     vim.keymap.set("n", "go", Snacks.picker.lsp_symbols, { desc = "Document symbols" })
     vim.keymap.set("n", "gO", Snacks.picker.lsp_workspace_symbols, { desc = "Workspace symbols" })
-    vim.keymap.set("n", "z=", Snacks.picker.spelling, { desc = "Show spelling suggestions" })
     vim.keymap.set("n", "<leader><leader>", Snacks.picker.smart, { desc = "Find recent file" })
     vim.keymap.set("n", "<leader>f<leader>", Snacks.picker.resume, { desc = "Resume last find" })
     vim.keymap.set("n", "<leader>fb", Snacks.picker.buffers, { desc = "Find buffer" })
@@ -367,11 +363,17 @@ if not vim.g.vscode then
     vim.keymap.set("n", "<leader>fH", Snacks.picker.highlights, { desc = "Find highlight" })
     vim.keymap.set("n", "<leader>fj", Snacks.picker.jumps, { desc = "Find jump" })
     vim.keymap.set("n", "<leader>fk", Snacks.picker.keymaps, { desc = "Find keymap" })
+    vim.keymap.set("n", "<leader>fl", Snacks.picker.lines, { desc = "Find line in buffer" })
     vim.keymap.set("n", "<leader>fm", Snacks.picker.marks, { desc = "Find mark" })
     vim.keymap.set("n", "<leader>fo", Snacks.picker.recent, { desc = "Find in :oldfiles" })
     vim.keymap.set("n", "<leader>fp", Snacks.picker.projects, { desc = "Find project" })
+    vim.keymap.set("n", "<leader>fq", Snacks.picker.qflist, { desc = "Find in quickfix list" })
     vim.keymap.set("n", "<leader>fr", Snacks.picker.registers, { desc = "Find register" })
+    vim.keymap.set("n", "<leader>fs", Snacks.picker.git_status, { desc = "Find changed file (git status)" })
+    vim.keymap.set("n", "<leader>fu", Snacks.picker.undo, { desc = "Find in undo history" })
     vim.keymap.set({ "n", "x" }, "<leader>fw", Snacks.picker.grep_word, { desc = "Find <word>" })
+    vim.keymap.set("n", "<leader>f:", Snacks.picker.command_history, { desc = "Find in command history" })
+    vim.keymap.set("n", "<leader>f/", Snacks.picker.search_history, { desc = "Find in search history" })
     vim.keymap.set("n", "<leader>x", "<cmd>lua Snacks.bufdelete()<cr>", { desc = "Delete buffer" })
 end
 -- }}}
@@ -388,6 +390,12 @@ if not vim.g.vscode then
 end
 require("mini.ai").setup {
     custom_textobjects = ai_textobjects,
+    mappings = {
+        around_next = "aN",
+        inside_next = "iN",
+        around_last = "aL",
+        inside_last = "iL",
+    },
 }
 
 require("mini.align").setup {}
@@ -455,11 +463,12 @@ if not vim.g.vscode then
             { mode = "n", keys = "<leader>f", desc = "+Find" },
             { mode = "n", keys = "<leader>g", desc = "+Git" },
             { mode = "n", keys = "<leader>p", desc = "+Plugins" },
+            { mode = "n", keys = "<leader>s", desc = "+Session" },
         },
     }
 
     require("mini.diff").setup {}
-    vim.keymap.set("n", "\\o", require("mini.diff").toggle_overlay, { desc = "Tooggle diff overlay" })
+    vim.keymap.set("n", "\\o", require("mini.diff").toggle_overlay, { desc = "Toggle diff overlay" })
 
     local MiniFiles = require "mini.files"
     local show_dotfiles = false
@@ -500,7 +509,7 @@ if not vim.g.vscode then
             vim.keymap.set("n", "<c-h>", function()
                 show_dotfiles = not show_dotfiles
                 MiniFiles.refresh { content = { filter = filter_dotfiles } }
-            end, { buffer = buf_id })
+            end, { buffer = buf_id, desc = "Toggle dotfiles" })
             vim.keymap.set("n", "gh", "h", { buffer = buf_id, desc = "Left" })
             vim.keymap.set("n", "gl", "l", { buffer = buf_id, desc = "Right" })
             vim.keymap.set("n", "<c-\\>", function()
@@ -560,7 +569,7 @@ require("mini.move").setup { options = { reindent_linewise = false } }
 local MiniOperators = require "mini.operators"
 MiniOperators.setup { exchange = { prefix = "" }, replace = { prefix = "s" } }
 MiniOperators.make_mappings("exchange", { textobject = "sx", line = "sxx", selection = "X" })
-vim.keymap.set("n", "S", "s$", { remap = true, desc = "Substite to end of line" })
+vim.keymap.set("n", "S", "s$", { remap = true, desc = "Substitute to end of line" })
 vim.keymap.set("n", "sX", "sx$", { remap = true, desc = "Exchange to end of line" })
 
 if not vim.g.vscode then
@@ -813,10 +822,7 @@ end
 
 -- LSP config {{{
 if not vim.g.vscode then
-    local capabilities = require("blink.cmp").get_lsp_capabilities()
-    vim.lsp.config("*", { capabilities = capabilities })
     vim.lsp.config("lua_ls", {
-        capabilities = capabilities,
         root_markers = { { ".luarc.json", ".luarc.jsonc" }, ".git" },
         settings = {
             Lua = {
@@ -828,7 +834,6 @@ if not vim.g.vscode then
     })
     vim.lsp.enable "lua_ls"
     vim.lsp.config("fsautocomplete", {
-        capabilities = capabilities,
         on_attach = function(client)
             client.server_capabilities.semanticTokensProvider = nil
         end,
