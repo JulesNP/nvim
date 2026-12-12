@@ -850,6 +850,376 @@ if not vim.g.vscode then
 end
 -- }}}
 
+-- Copy Markdown as HTML {{{
+-- Windows PowerShell's `Set-Clipboard -AsHtml` mangles non-Latin-1 characters, so build
+-- the CF_HTML clipboard format from UTF-8 bytes and add the Markdown as plain text.
+-- Reads "<html>\0<markdown>" from stdin as raw bytes to avoid console encoding issues.
+local windows_clipboard_script = [[
+Add-Type -AssemblyName System.Windows.Forms
+$utf8 = [Text.UTF8Encoding]::new($false)
+$stdin = New-Object IO.MemoryStream
+[Console]::OpenStandardInput().CopyTo($stdin)
+$html, $md = $utf8.GetString($stdin.ToArray()).Split([char]0)
+$pre = '<html><body><!--StartFragment-->'
+$post = '<!--EndFragment--></body></html>'
+$header = "Version:0.9`r`nStartHTML:{0:D10}`r`nEndHTML:{1:D10}`r`nStartFragment:{2:D10}`r`nEndFragment:{3:D10}`r`n"
+$startHtml = $utf8.GetByteCount(($header -f 0, 0, 0, 0))
+$startFragment = $startHtml + $utf8.GetByteCount($pre)
+$endFragment = $startFragment + $utf8.GetByteCount($html)
+$endHtml = $endFragment + $utf8.GetByteCount($post)
+$cfHtml = ($header -f $startHtml, $endHtml, $startFragment, $endFragment) + $pre + $html + $post
+$data = New-Object Windows.Forms.DataObject
+$data.SetData('HTML Format', (New-Object IO.MemoryStream (, $utf8.GetBytes($cfHtml))))
+$data.SetData([Windows.Forms.DataFormats]::UnicodeText, $md)
+[Windows.Forms.Clipboard]::SetDataObject($data, $true)
+]]
+
+-- Reads "<html>\0<markdown>" from stdin and sets both HTML and plain text
+local mac_clipboard_script = [[
+ObjC.import("AppKit");
+function run() {
+    const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+    const [html, md] = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)).split("\0");
+    const pb = $.NSPasteboard.generalPasteboard;
+    pb.clearContents;
+    pb.setStringForType($(html), $.NSPasteboardTypeHTML);
+    pb.setStringForType($(md), $.NSPasteboardTypeString);
+}
+]]
+
+-- pandoc can't read text-drawn tables, so turn them into GFM pipe tables first. Handles:
+--   box-drawing   ┌───┬───┐   (also ╔═╗ double and ┏━┓ heavy lines)
+--   bordered ASCII +---+---+   (snow sql, mysql)
+--   psql           a | b / ---+---
+--   column-aligned a    b / ---  --- (sqlite .mode column)
+-- NOTE: Lua character classes match bytes, not characters, so box-drawing characters
+-- are compared as whole strings instead of with patterns like [║┃].
+local box_kinds = {
+    ["┌"] = "top",
+    ["╔"] = "top",
+    ["┏"] = "top",
+    ["├"] = "sep",
+    ["╞"] = "sep",
+    ["╟"] = "sep",
+    ["╠"] = "sep",
+    ["┣"] = "sep",
+    ["└"] = "bottom",
+    ["╚"] = "bottom",
+    ["┗"] = "bottom",
+    ["│"] = "row",
+    ["║"] = "row",
+    ["┃"] = "row",
+}
+
+local function count(str, char)
+    return select(2, str:gsub(vim.pesc(char), ""))
+end
+
+local function split_cells(line, sep, has_border)
+    local parts = vim.split(vim.trim(line), sep, { plain = true })
+    local first, last = 1, #parts
+    if has_border then
+        first, last = 2, #parts - 1
+    end
+    local cells = {}
+    for i = first, last do
+        cells[#cells + 1] = (vim.trim(parts[i]):gsub("|", "\\|"))
+    end
+    return cells
+end
+
+-- Joins the lines of a multi-line row cell by cell
+local function merge_row_lines(row_lines)
+    local merged = {}
+    for _, cells in ipairs(row_lines) do
+        for i, cell in ipairs(cells) do
+            if cell ~= "" then
+                merged[i] = merged[i] and (merged[i] .. " " .. cell) or cell
+            end
+            merged[i] = merged[i] or ""
+        end
+    end
+    return merged
+end
+
+-- groups: the row lines between separator lines
+local function pipe_table(groups)
+    groups = vim.tbl_filter(function(g)
+        return #g > 0
+    end, groups)
+    local rows = {}
+    if #groups == 1 then
+        rows = groups[1] -- no separators: one row per line
+    elseif #groups == 2 then
+        rows = { merge_row_lines(groups[1]), unpack(groups[2]) } -- header separator only
+    else
+        rows = vim.tbl_map(merge_row_lines, groups) -- separator between every row
+    end
+    -- Pad columns to equal width so the table also reads well as plain text
+    local ncols, widths = 0, {}
+    for _, row in ipairs(rows) do
+        ncols = math.max(ncols, #row)
+        for c, cell in ipairs(row) do
+            widths[c] = math.max(widths[c] or 3, vim.fn.strdisplaywidth(cell))
+        end
+    end
+    local function format_row(cells)
+        local padded = {}
+        for c = 1, ncols do
+            local cell = cells[c] or ""
+            padded[c] = cell .. string.rep(" ", (widths[c] or 3) - vim.fn.strdisplaywidth(cell))
+        end
+        return "| " .. table.concat(padded, " | ") .. " |"
+    end
+    local out = {}
+    for i, row in ipairs(rows) do
+        out[#out + 1] = format_row(row)
+        if i == 1 then
+            local dashes = {}
+            for c = 1, ncols do
+                dashes[c] = string.rep("-", widths[c] or 3)
+            end
+            out[#out + 1] = format_row(dashes)
+        end
+    end
+    return out
+end
+
+-- One entry per display column, so wide characters keep their alignment
+local function display_chars(line)
+    local cols = {}
+    for _, char in ipairs(vim.fn.split(line, [[\zs]])) do
+        cols[#cols + 1] = char
+        for _ = 2, vim.fn.strdisplaywidth(char) do
+            cols[#cols + 1] = ""
+        end
+    end
+    return cols
+end
+
+-- Start columns (0-based) of each dash run in a line of only dashes and spaces
+local function dash_run_starts(line)
+    if not line:match "^[%- ]+$" then
+        return nil
+    end
+    local starts, pos = {}, 1
+    while true do
+        local first, last = line:find("%-+", pos)
+        if not first then
+            break
+        end
+        starts[#starts + 1], pos = first - 1, last + 1
+    end
+    return #starts >= 2 and starts or nil
+end
+
+-- Cuts a line at the column starts; each cell runs up to where the next column starts
+local function slice_columns(line, starts)
+    local cols, cells = display_chars(line), {}
+    for i, start in ipairs(starts) do
+        local stop = math.min(starts[i + 1] or #cols, #cols)
+        cells[i] = (vim.trim(table.concat(cols, "", start + 1, stop)):gsub("|", "\\|"))
+    end
+    return cells
+end
+
+-- Every dash run must start exactly where a word starts in the header
+local function header_fits(header, starts)
+    local cols = display_chars(header)
+    for _, start in ipairs(starts) do
+        local char = cols[start + 1]
+        if not char or char == " " or char == "" or (start > 0 and cols[start] ~= " ") then
+            return false
+        end
+    end
+    return true
+end
+
+local function text_tables_to_pipe(lines)
+    local out, fence, mode, groups, psql_cols, after_table = {}, nil, nil, nil, 0, false
+    local column_starts
+    local function flush()
+        if mode then
+            if #out > 0 and out[#out] ~= "" then
+                out[#out + 1] = ""
+            end
+            vim.list_extend(out, pipe_table(groups))
+            mode, groups, after_table = nil, nil, true
+        end
+    end
+    local function start(new_mode, new_groups)
+        mode, groups = new_mode, new_groups or { {} }
+    end
+
+    local function box_line(t)
+        local kind = box_kinds[vim.fn.strcharpart(t, 0, 1)]
+        if not kind or (mode and mode ~= "box") then
+            return false
+        end
+        if not mode then
+            start "box"
+        end
+        if kind == "sep" then
+            groups[#groups + 1] = {}
+        elseif kind == "row" then
+            local normalized = t:gsub("║", "│"):gsub("┃", "│")
+            table.insert(groups[#groups], split_cells(normalized, "│", true))
+        elseif kind == "bottom" then
+            flush()
+        end
+        return true
+    end
+
+    local function ascii_line(t)
+        local border = t:match "^%+[%-=+]*%+$" and t:find "[%-=]"
+        if not mode then
+            if border then
+                start "ascii"
+            end
+            return border ~= nil
+        elseif mode ~= "ascii" then
+            return false
+        elseif border or (t:match "^|[%-=+:]+|$" and t:find("-", 1, true)) then
+            groups[#groups + 1] = {}
+        elseif vim.startswith(t, "|") then
+            table.insert(groups[#groups], split_cells(t, "|", true))
+        else
+            return false
+        end
+        return true
+    end
+
+    local function psql_line(t)
+        if mode == "psql" then
+            if t ~= "" and count(t, "|") == psql_cols - 1 then
+                table.insert(groups[2], split_cells(t, "|", false))
+                return true
+            end
+            flush()
+            return t:match "^%(%d+ rows?%)$" ~= nil -- drop the row-count footer
+        end
+        -- Separator under the header: needs one "+" per "|" in the header line,
+        -- which keeps Markdown "---" heading underlines from matching
+        local header = out[#out]
+        local pluses = count(t, "+")
+        if mode or not t:match "^%-+[%-+]*$" or pluses == 0 or not header or count(header, "|") ~= pluses then
+            return false
+        end
+        table.remove(out)
+        psql_cols = pluses + 1
+        start("psql", { { split_cells(header, "|", false) }, {} })
+        return true
+    end
+
+    local function column_line(t, line)
+        if mode == "columns" then
+            if t == "" then
+                return false
+            end
+            table.insert(groups[2], slice_columns(line, column_starts))
+            return true
+        end
+        local header = out[#out]
+        local starts = not mode and header and vim.trim(header) ~= "" and dash_run_starts(line)
+        if not starts or not header_fits(header, starts) then
+            return false
+        end
+        table.remove(out)
+        column_starts = starts
+        start("columns", { { slice_columns(header, starts) }, {} })
+        return true
+    end
+
+    for _, line in ipairs(lines) do
+        local t = vim.trim(line)
+        if fence or not (psql_line(t) or box_line(t) or ascii_line(t) or column_line(t, line)) then
+            flush()
+            local marker = t:match "^```+" or t:match "^~~~+"
+            if marker and not fence then
+                fence = marker
+            elseif fence and vim.startswith(t, fence) then
+                fence = nil
+            end
+            -- A table needs a blank line after it, or the next line joins its last row
+            if after_table and t ~= "" then
+                out[#out + 1] = ""
+            end
+            after_table = false
+            out[#out + 1] = line
+        end
+    end
+    flush()
+    return out
+end
+
+local table_cell_style = "border: 1px solid #888; padding: 4px 8px;"
+
+-- Adds CSS to an attribute string, merging into an existing style="" if there is one
+local function add_style(attrs, style)
+    if attrs:find('style="', 1, true) then
+        return (attrs:gsub('style="', 'style="' .. style .. " ", 1))
+    end
+    return attrs .. ' style="' .. style .. '"'
+end
+
+-- Pasted HTML keeps inline styles but not stylesheets, so put borders on each cell.
+-- %f[%s>] stops "<th" from matching "<thead".
+local function style_tables(html)
+    html = html:gsub("<table%f[%s>]([^>]*)>", function(attrs)
+        return "<table" .. add_style(attrs, "border-collapse: collapse;") .. ">"
+    end)
+    return (
+        html:gsub("<(t[hd])%f[%s>]([^>]*)>", function(tag, attrs)
+            return "<" .. tag .. add_style(attrs, table_cell_style) .. ">"
+        end)
+    )
+end
+
+--- Returns the clipboard command and whether it also wants the Markdown on stdin
+local function html_clipboard_cmd()
+    if vim.fn.has "wsl" == 1 or vim.fn.has "win32" == 1 then
+        local exe = vim.fn.has "wsl" == 1 and "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+            or "powershell.exe"
+        -- -EncodedCommand takes base64 of UTF-16LE; the script is ASCII
+        local encoded = vim.base64.encode((windows_clipboard_script:gsub(".", "%0\0")))
+        return { exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded }, true
+    elseif vim.fn.has "mac" == 1 then
+        return { "osascript", "-l", "JavaScript", "-e", mac_clipboard_script }, true
+    elseif vim.env.WAYLAND_DISPLAY then
+        return { "wl-copy", "--type", "text/html" }, false
+    elseif vim.env.DISPLAY then
+        return { "xclip", "-selection", "clipboard", "-t", "text/html" }, false
+    end
+end
+
+vim.api.nvim_create_user_command("CopyHtml", function(opts)
+    if vim.env.SSH_CONNECTION and vim.fn.has "wsl" == 0 then
+        return vim.notify("CopyHtml: no rich-text clipboard over SSH", vim.log.levels.ERROR)
+    end
+    local cmd, with_markdown = html_clipboard_cmd()
+    if not cmd then
+        return vim.notify("CopyHtml: no supported clipboard found", vim.log.levels.ERROR)
+    end
+    local lines = vim.api.nvim_buf_get_lines(0, opts.line1 - 1, opts.line2, false)
+    -- Text-drawn tables become Markdown tables in both the HTML and the plain-text copy
+    local markdown = text_tables_to_pipe(lines)
+    local res = vim.system({ "pandoc", "-f", "gfm", "-t", "html" }, { stdin = markdown }):wait()
+    if res.code ~= 0 then
+        return vim.notify(res.stderr, vim.log.levels.ERROR)
+    end
+    local html = style_tables(res.stdout)
+    local stdin = with_markdown and (html .. "\0" .. table.concat(markdown, "\n")) or html
+    -- stdout/stderr off: xclip and wl-copy keep running in the background to own the
+    -- clipboard, and open output pipes would stop Nvim from noticing the command finished
+    vim.system(cmd, { stdin = stdin, stdout = false, stderr = false }, function(r)
+        vim.schedule(function()
+            vim.notify(r.code == 0 and "Copied as HTML" or "CopyHtml: clipboard command failed")
+        end)
+    end)
+end, { range = "%", desc = "Copy Markdown as HTML" })
+vim.keymap.set({ "n", "x" }, "<leader>y", ":CopyHtml<cr>", { silent = true, desc = "Copy Markdown as HTML" })
+-- }}}
+
 -- Deferred settings {{{
 if vim.g.vscode and vim.g.vscode_clipboard then
     vim.g.clipboard = vim.g.vscode_clipboard
